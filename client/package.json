@@ -17,11 +17,11 @@
     "jquery-contextmenu": "^2.8.1",
     "jquery-ui": "^1.13.2",
     "jquery.cookie": "^1.4.1",
-    "patch-package": "^7.0.0",
+    "patch-package": "^8.0.1",
     "split.js": "^1.5.11"
   },
   "devDependencies": {
     "browserify": "^14.5.0",
-    "terser": "^5.14.2"
+    "terser": "^5.51.3"
   }
 }

@@ -21,7 +21,7 @@ class DFD2Onto:
             return name + self.INST_SUFFIX
 
     def get_instance_number(self, node: Node):
-        m = re.match(".+" + self.INST_SUFFIX + "_(\d+)", node.name)
+        m = re.match(".+" + self.INST_SUFFIX + "_(\\d+)", node.name)
         if m and len(m.groups()) > 0:
             return int(m.groups()[0])
         elif node.name.endswith(self.INST_SUFFIX):
@@ -42,7 +42,10 @@ class DFD2Onto:
     def get_node_order(self, node: Node, onto: Onto, visited_nodes : List[Node] = []):
         if not node:
             return -1
-        
+
+        if node in visited_nodes:
+            return 0
+
         if "order" in node.attributes:
             return node.attributes["order"]
         if self.is_prototype(node, onto) or self.is_resource(node, onto):
@@ -50,17 +53,17 @@ class DFD2Onto:
 
         new_visited_nodes = [n for n in visited_nodes]
         new_visited_nodes.append(node)
-        if self.instance_of_type(node, "Input", onto) and node not in visited_nodes:
+        if self.instance_of_type(node, "Input", onto):
             prev_output = first(onto.get_nodes_linked_to(node, "is_used"))
             return self.get_node_order(prev_output, onto, new_visited_nodes) + 1
-        if self.instance_of_type(node, "Output", onto) and node not in visited_nodes:
+        if self.instance_of_type(node, "Output", onto):
             owner = first(onto.get_nodes_linked_to(node, "has"))
             return self.get_node_order(owner, onto, new_visited_nodes) + 1
-        
+
         result = 0
         belongings = onto.get_nodes_linked_from(node, "has")
         for b in belongings:
-            if self.instance_of_type(b, "Input", onto) and node not in visited_nodes:
+            if self.instance_of_type(b, "Input", onto):
                 result = max(result, self.get_node_order(b, onto, new_visited_nodes) + 1)
         return result
 
@@ -87,6 +90,8 @@ class DFD2Onto:
             index += 1
 
     def layout_onto(self, onto: Onto):
+        onto.nodes = sorted(onto.nodes, key = lambda node: node.attributes["position"][0] if "position" in node.attributes else 1e100)
+
         for node in onto.nodes:
             node.attributes["order"] = self.get_node_order(node, onto)
 
@@ -165,11 +170,12 @@ class DFD2Onto:
             result = dfdOnto.add_node(motherNode.name, { "mother": motherNode.id })
         return result
 
-    def instanciate_node(self, motherNode: Node, hostNode: Node, instNmb, instAttrs, dfdOnto: Onto, dfdI: Node, dfdO: Node):
+    def instanciate_node(self, motherNode: Node, hostNodes: List[Node], instNmb, instAttrs, dfdOnto: Onto, dfdI: Node, dfdO: Node):
         instanceNode = dfdOnto.add_node(self.get_instance_name(motherNode.name, instNmb), instAttrs)
         protoNode = self.add_proto_node(motherNode, dfdOnto)
         dfdOnto.link_nodes(instanceNode, protoNode, "is_instance")
-        dfdOnto.link_nodes(instanceNode, hostNode, "is_hosted")
+        for hostNode in hostNodes:
+            dfdOnto.link_nodes(instanceNode, hostNode, "is_hosted")
         # Add inputs.
         motherInputs = self.onto.get_typed_nodes_linked_from(motherNode, "has", "Input")
         motherInputs = sorted(motherInputs, key = lambda inp: inp.id)
@@ -211,37 +217,39 @@ class DFD2Onto:
 
     def get_hosting(self, node: Node, dfdNode: dict, dfdOnto: Onto):
         '''
-        Get the computing resource instance associated with the given node.
-        If there is an instance in the task ontology, it is returned. Otherwise, it is created and appended to the task ontology.
+        Get the computing resource instances associated with the given node.
+        For each resource, if there is already an instance in the task ontology, it is returned.
+        Otherwise, it is created and appended to the task ontology.
         @param node - node to get hosting for.
         @param dfdNode - corresponding node from the DFD.
         @param dfdOnto - task ontology.
-        @return the computing rource instance for given node.
+        @return the computing rource instances for given node.
         '''
         workers = self.onto.get_nodes_linked_to(node, "is_instance")
         n = len(workers)
         if n == 0:
             raise ValueError("No worker for <" + node.name + ">")
-        elif n > 1:
-            raise ValueError("Ambigous worker for <" + node.name + ">")
-        workerType = first(self.onto.get_nodes_linked_from(workers[0], "is_a"))
-        resources = self.onto.get_nodes_linked_from(workerType, "is_used")
-        n = len(resources)
-        if n == 0:
-            raise ValueError("No computing resource can handle <" + node.name + ">")
-        elif n > 1:
-            raise ValueError("Ambigous computing resource for <" + node.name + ">")
-        res = first(resources)
-        resProto = first(dfdOnto.get_nodes_by_name(res.name))
-        if not resProto:
-            resProto = dfdOnto.add_node(res.name)
-        resAddress = self.get_res_address(resProto, dfdNode)
-        resInstName = resProto.name + "@" + resAddress
-        hosting = first(dfdOnto.get_nodes_by_name(resInstName))
-        if not hosting:
-            hosting = dfdOnto.add_node(resInstName, { "address": resAddress })
-            dfdOnto.link_nodes(hosting, resProto, "is_instance")
-        return hosting
+        result = []
+        for worker in workers:
+            workerType = first(self.onto.get_nodes_linked_from(worker, "is_a"))
+            resources = self.onto.get_nodes_linked_from(workerType, "is_used")
+            n = len(resources)
+            if n == 0:
+                raise ValueError("No computing resource can handle <" + node.name + ">")
+            elif n > 1:
+                raise ValueError("Ambigous computing resource for <" + node.name + ">")
+            res = first(resources)
+            resProto = first(dfdOnto.get_nodes_by_name(res.name))
+            if not resProto:
+                resProto = dfdOnto.add_node(res.name)
+            resAddress = self.get_res_address(resProto, dfdNode)
+            resInstName = resProto.name + "@" + resAddress
+            hosting = first(dfdOnto.get_nodes_by_name(resInstName))
+            if not hosting:
+                hosting = dfdOnto.add_node(resInstName, { "address": resAddress })
+                dfdOnto.link_nodes(hosting, resProto, "is_instance")
+            result.append(hosting)
+        return result
 
     def get_onto(self, dfdJSON) -> Onto:
         dfdNodes = dfdJSON["nodes"]
@@ -256,7 +264,7 @@ class DFD2Onto:
             # Add node.
             resultAttrs = {}
             motherNode = first(self.onto.get_nodes_by_name(dfdNode["title"]))
-            hostNode = self.get_hosting(motherNode, dfdNode, result)
+            hostNodes = self.get_hosting(motherNode, dfdNode, result)
             instNmb = 1
             if dfdNode["title"] in resultInstances:
                 instNmb = resultInstances[dfdNode["title"]]
@@ -264,10 +272,11 @@ class DFD2Onto:
                 resultInstances[dfdNode["title"]] = instNmb
             else:
                 resultInstances[dfdNode["title"]] = instNmb
-            instanceNode = self.instanciate_node(motherNode, hostNode, instNmb, \
+            instanceNode = self.instanciate_node(motherNode, hostNodes, instNmb, \
                                                  { "settingsVal": self.get_dfd_data(dfdNode, "settingsVal"), \
                                                    "settingsType": self.get_dfd_data(dfdNode, "settingsType"), \
-                                                   "dfd": dfdNode["id"] }, \
+                                                   "dfd": dfdNode["id"],
+                                                   "position": dfdNode["position"] }, \
                                                  result, resultI, resultO)
             resultNodesArr[dfdNode["id"]] = instanceNode
         # Add data connection from DFD as is_used links.
@@ -285,8 +294,11 @@ class DFD2Onto:
 
     def io_has_hosting(self, dfdOnto: Onto, ioNode: Node, hostNode):
         opNode = first(dfdOnto.get_nodes_linked_to(ioNode, "has"))
-        result = first(dfdOnto.get_nodes_linked_from(opNode, "is_hosted"))
-        return hostNode == result
+        opHosts = dfdOnto.get_nodes_linked_from(opNode, "is_hosted")
+        for opHost in opHosts:
+            if hostNode == opHost:
+                return True
+        return False
 
     def find_rxtx(self, dfdOnto: Onto, srcHost: Node, dstHost: Node):
         '''
@@ -365,6 +377,7 @@ class DFD2Onto:
         @return updated rxtxNmb.
         '''
         belongingsToRemove = dfdOnto.get_nodes_linked_from(node, "has")
+        # FIXME: taking first is not realy safe here as we allow multiple hostings for the node.
         targetHost = first(dfdOnto.get_nodes_linked_from(node, "is_hosted"))
         for b in belongingsToRemove:
             isInput = self.instance_of_type(b, "Input", dfdOnto)
@@ -375,7 +388,7 @@ class DFD2Onto:
             for c in connected:
                 if self.io_has_hosting(dfdOnto, c, hostNode):
                     rxtx = self.find_rxtx(dfdOnto, hostNode, targetHost)
-                    rxtxInst = self.instanciate_node(rxtx, hostNode, rxtxNmb, \
+                    rxtxInst = self.instanciate_node(rxtx, [ hostNode ], rxtxNmb, \
                                                      { "settingsVal": { "Node Address": b.id, \
                                                                         "Target Address": targetHost.attributes["address"] }, \
                                                        "settingsType": { "Node Address": "Integer", \
@@ -419,16 +432,21 @@ class DFD2Onto:
         dfdO = first(result.get_nodes_by_name("Output"))
         needsRelayout = False
         corTable = {}
-        
+
         # Replace I/O.
         dfdNodes = result.nodes.copy()
         for node in dfdNodes:
-            aff = first(result.get_nodes_linked_from(node, "is_hosted"))
-            if aff and (aff.id != hostNode.id):
+            nodeHosts = result.get_nodes_linked_from(node, "is_hosted")
+            needsIOReplacement = len(nodeHosts) > 0
+            for nodeHost in nodeHosts:
+                if nodeHost.id == hostNode.id:
+                    needsIOReplacement = False
+                    break
+            if needsIOReplacement:
                 rxtxNmb = self.replace_io(result, node, hostNode, rxtxNmb, dfdI, dfdO, corTable)
                 needsRelayout = True
-        
-        # Cleanup unusedd operators.
+
+        # Cleanup unused operators.
         dfdNodes = result.nodes.copy()
         for node in dfdNodes:
             if ("mother" in node.attributes) and \

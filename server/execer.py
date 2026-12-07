@@ -6,6 +6,7 @@ import enum
 import json
 import sys
 import traceback
+import numpy as np
 from threading import Thread, Lock
 from typing import Any, Callable
 
@@ -25,8 +26,23 @@ class OperatorError(Exception):
         self.line = line
         self.message = message
 
+    def error_message(self):
+        errMgs = str(self)
+        print(errMgs)
+        return '{ "command": "error", "message": %s }' % (json.dumps(errMgs))
+
     def __str__(self):
         return "SciVi operator <%s> error in file <%s> line %d:\n%s" % (self.name, self.path, self.line, self.message)
+
+class NPEncoder(json.JSONEncoder):
+    def default(self, obj):
+        if isinstance(obj, np.integer):
+            return int(obj)
+        if isinstance(obj, np.floating):
+            return float(obj)
+        if isinstance(obj, np.ndarray):
+            return obj.tolist()
+        return super(NPEncoder, self).default(obj)
 
 class Execer(Thread):
     def __init__(self, onto: Onto, taskOnto: Onto, nodeStates: dict[int, dict[str, Any]],
@@ -38,6 +54,7 @@ class Execer(Thread):
         self.isRunning = True
         self.glob = {}
         self.cache = {}
+        self.buffer = {}
         self.nodeStates = nodeStates
         self.commandServerLoop = eventLoop
         self.processLoop = asyncio.new_event_loop()
@@ -73,6 +90,7 @@ class Execer(Thread):
 
     def publish_file(self, path):
         self.publishedFiles.append(path)
+        return f"/storage/{path}"
 
     def get_belonging_instance(self, instNode: Node, protoOfBelonging: Node):
         belongingNodes = self.taskOnto.get_nodes_linked_from(instNode, "has")
@@ -90,7 +108,7 @@ class Execer(Thread):
             outputInst = first(self.taskOnto.get_nodes_linked_to(inputInst, "is_used"))
             # FIXME: Sometimes there are two nodes of the same name with only
             # one actually connected. Set to True iif at least one is used.
-            hasInputs[inputNode.name] = outputInst is not None or hasInputs[inputNode.name]
+            hasInputs[inputNode.name] = outputInst is not None or (inputNode.name in hasInputs and hasInputs[inputNode.name])
             if outputInst and (outputInst.id in self.buffer):
                 inputs[inputNode.name] = self.buffer[outputInst.id]
         return inputs, hasInputs
@@ -107,11 +125,17 @@ class Execer(Thread):
             exec(code, context)
         except Exception as e:
             cl, exc, tb = sys.exc_info()
-            raise OperatorError(name, path, traceback.extract_tb(tb)[-1][1], cl.__name__ + ": " + str(e))
+            opErr = OperatorError(name, path, traceback.extract_tb(tb)[-1][1], cl.__name__ + ": " + str(e))
+            self.push_message_to_send(opErr.error_message())
 
-    def execute_code(self, workerNode: Node, mode: ExecutionMode, inputs: dict, hasInputs: dict, outputs: dict, settings, cache, node_state: dict):
-        context = { "INPUT": inputs, "HAS_INPUT": hasInputs, "OUTPUT": outputs, "SETTINGS_VAL": settings, \
-                    "CACHE": cache, "GLOB": self.glob, "STATE": node_state,\
+    def execute_code(self,
+                     workerNode: Node, mode: ExecutionMode,
+                     inputs: dict, hasInputs: dict,
+                     outputs: dict, settings,
+                     cache: dict, node_state: dict,
+                     opID: int):
+        context = { "INPUT": inputs, "HAS_INPUT": hasInputs, "OUTPUT": outputs, "SETTINGS_VAL": settings,
+                    "CACHE": cache, "GLOB": self.glob, "STATE": node_state, "OPERATOR_ID": opID,
                     "MODE": mode.name, "PROCESS": self.process, "PUBLISH_FILE": self.publish_file }
         if "inline" in workerNode.attributes:
             self.guarded_exec(workerNode.name, "inline", workerNode.attributes["inline"], context)
@@ -128,20 +152,20 @@ class Execer(Thread):
         workerNode = first(self.onto.get_typed_nodes_linked_to(motherNode, "is_instance", "ServerSideWorker"))
         inputs, hasInputs = self.gen_inputs(instNode, protoNode)
         outputs = {}
-        if not instNode.id in self.cache:
-            self.cache[instNode.id] = {}
-        if not instNode.id in self.nodeStates:
-            self.nodeStates[instNode.id] = {}
+        dfdID = int(instNode.attributes["dfd"])
+        if not dfdID in self.cache:
+            self.cache[dfdID] = {}
+        if not dfdID in self.nodeStates:
+            self.nodeStates[dfdID] = {}
         self.execute_code(workerNode, mode, inputs, hasInputs, outputs, instNode.attributes["settingsVal"],
-                          self.cache[instNode.id], self.nodeStates[instNode.id])
+                          self.cache[dfdID], self.nodeStates[dfdID], dfdID)
         self.store_outputs(instNode, protoNode, outputs)
 
     def execute_node(self, instNode: Node, mode: ExecutionMode):
         protoNode = first(self.taskOnto.get_nodes_linked_from(instNode, "is_instance"))
         self.execute_worker(instNode, protoNode, mode)
-        
+
     def turn(self, mode: ExecutionMode):
-        self.buffer = {}
         self.processScheduled = False
         executed = set()
         nodes_to_execute = []
@@ -162,3 +186,60 @@ class Execer(Thread):
                     command = {"command": "wait_for_destruction",
                                     "progress": len(executed) / nodes_to_execute_count}
                     self.push_message_to_send(json.dumps(command))
+
+    def quoted_str(self, x):
+        if isinstance(x, str):
+            return f"\"{x}\""
+        else:
+            return str(x)
+
+    def serialize(self, value, type):
+        if type == "JSON":
+            return json.dumps(value, cls = NPEncoder)
+        else:
+            return value
+
+    def call_api(self, apiID: int, inputs, callerID: int):
+        apiNode = self.onto.get_node_by_id(apiID)
+        apiOperatorNode = first(self.onto.get_nodes_linked_to(apiNode, "has"))
+        # HINT: currently, API is calleable for server-side workers only.
+        apiWorkerNode = first(self.onto.get_typed_nodes_linked_to(apiOperatorNode, "is_instance", "ServerSideWorker"))
+        apiOutputs = self.onto.get_typed_nodes_linked_from(apiNode, "has", "Output")
+        n = len(apiOutputs)
+        if n == 1:
+            apiOutputType = first(self.onto.get_typed_nodes_linked_from(apiOutputs[0], "is_a", "Type"))
+            types = apiOutputType.name
+        else:
+            types = []
+            for apiOutput in apiOutputs:
+                apiOutputType = first(self.onto.get_typed_nodes_linked_from(apiOutput, "is_a", "Type"))
+                types.append(apiOutputType.name)
+
+        outputs = [ None ]
+        if callerID in self.cache:
+            cache = self.cache[callerID]
+        else:
+            cache = {}
+        context = { "GLOB": self.glob, "CACHE": cache, "MODE": "APICALL",
+                    "OUTPUTS": outputs, "PUBLISH_FILE": self.publish_file }
+        if "inline" in apiWorkerNode.attributes:
+            p = "inline"
+            code = apiWorkerNode.attributes["inline"]
+        elif "path" in apiWorkerNode.attributes:
+            p = apiWorkerNode.attributes["path"]
+            context["__name__"] = p.replace("/", ".").strip(".py")
+            with open(p, encoding="utf-8") as f:
+                code = f.read()
+        else:
+            print("Error: Can't execute node. 'path' not in workerNode.attributes");
+            return
+        code += f"\n\nOUTPUTS[0] = {apiNode.name}({",".join(list(map(self.quoted_str, inputs)))})\n"
+        self.guarded_exec(apiOperatorNode.name, p, code, context)
+
+        if n == 1:
+            outputs[0] = self.serialize(outputs[0], types)
+        else:
+            for i in range(n):
+                outputs[0][i] = self.serialize(outputs[0][i], types[i])
+
+        return outputs[0], types

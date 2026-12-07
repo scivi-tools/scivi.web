@@ -206,6 +206,7 @@ ul
 #scivi_settings_header
 {
     text-align: center;
+    margin-bottom: 5px;
 }
 
 #scivi_btn_rmnode
@@ -412,28 +413,85 @@ input[type="file"]
     cursor: default;
 }
 
-/***************************/
-/*       Loader stuff      */
-/***************************/
-
-.loader
+.scivi_tabbar
 {
-    border: 8px solid #b8b8b9;
-    border-top: 8px solid #333745;
-    border-radius: 50%;
-    width: 60px;
-    height: 60px;
-    position: relative;
-    left: 50%;
-    top: 50%;
-    margin-top: -30px;
-    margin-left: -30px;
-    display: none;
-    animation: spin 2s linear infinite;
+    margin-top: 18px;
+    margin-left: 70px;
+    margin-right: 70px;
+    background-color: #ddd;
 }
 
-@keyframes spin
+.scivi_tab
 {
-    0% { transform: rotate(0deg); }
-    100% { transform: rotate(360deg); }
+    background-color: #ddd;
+    padding-left: 10px;
+    padding-right: 10px;
+    height: 36px;
+    display: inline-block;
+    text-align: center;
+    text-decoration: none;
+    border: none;
+    color: #000;
+    cursor: pointer;
+    font-family: Helvetica Neue;
+    font-size: 16px;
+}
+
+.scivi_tab:hover
+{
+    background-color: #B8B8E0;
+}
+
+.scivi_tab_selected
+{
+    background: #888;
+    color: #fff;
+}
+
+.scivi_row
+{
+    display: flex;
+    flex-direction: row;
+    column-gap: 10px;
+}
+
+/***************************/
+/*       Spinner stuff      */
+/***************************/
+
+.scivi_spinner
+{
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    background: rgba(0, 0, 0, 0.6);
+    color: #fff;
+    font-size: 16px;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+    z-index: 5;
+    transition: opacity 0.3s ease;
+    display: none;
+}
+.scivi_spinner_circle
+{
+    width: 60px;
+    height: 60px;
+    border: 3px solid rgba(255, 255, 255, 0.3);
+    border-top-color: #ffffff;
+    border-radius: 50%;
+    animation: scivi_spinner_spin 1s linear infinite;
+    margin-bottom: 12px;
+}
+@keyframes scivi_spinner_spin
+{
+    to
+    {
+        transform: rotate(360deg);
+    }
 }

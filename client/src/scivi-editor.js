@@ -35,6 +35,9 @@ const VISUALIZATION_MODE = 1;
 const IOT_PROGRAMMING_MODE = 2;
 const MIXED_MODE = 3;
 
+const EDITOR_SPINNER = 1;
+const VIS_SPINNER = 2;
+
 module.exports = SciViEditor;
 
 function SciViEditor()
@@ -52,6 +55,10 @@ function SciViEditor()
     SciViEditor.prototype.mode = null;
     SciViEditor.prototype.selectedNode = null;
     SciViEditor.prototype.command_socket = null;
+    SciViEditor.prototype.apiResponses = {};
+    // Forked (or shared-backend) mode means that some SciVi client formed a templated DFD for immediate run and spawned
+    // another client (aka forked) that should connect to exactly the same server instance (backend) as the spawner.
+    SciViEditor.prototype.forked = false;
 }
 
 SciViEditor.prototype.run = function (mode)
@@ -80,6 +87,7 @@ SciViEditor.prototype.run = function (mode)
     });
 
     $("#scivi_btn_visualize").html(this.runButtonName(mode));
+    $("#scivi_btn_visualize_alt").html(this.runButtonName(mode));
 
     editor.view.resize();
 
@@ -130,13 +138,15 @@ SciViEditor.prototype.run = function (mode)
             editor.removeNode(nodes[0]);
     });
 
-    $("#scivi_btn_visualize").click((e) => {
+    const clickCB = (e) => {
         if (this.inVisualization && e.shiftKey) {
             this.saveFile(JSON.stringify(this.taskOnto), "task.ont", ".ont", "text/plain;charset=utf-8", true)
         } else {
             this.startVisualization();
         }
-    });
+    }
+    $("#scivi_btn_visualize").click(clickCB);
+    $("#scivi_btn_visualize_alt").click(clickCB);
 
     $("#scivi_btn_save").click(() => {
         var content = JSON.stringify(editor.toJSON(), function(key, value) {
@@ -201,20 +211,45 @@ SciViEditor.prototype.run = function (mode)
 
     this.visuals = [];
 
-    var urlParams = new URLSearchParams(window.location.search);
-    var preset = urlParams.get("preset");
-    var autorun = urlParams.get("start");
-    if (preset) {
-        $(".loader").show();
+    this.forked = false;
+
+    const urlParams = new URLSearchParams(window.location.search);
+    const preset = urlParams.get("preset");
+    if (preset !== null) {
+        const autorun = urlParams.get("start");
+        this.showSpinner(EDITOR_SPINNER);
         $.getJSON("preset/" + preset, async (data) => {
-            $(".loader").hide();
+            this.hideSpinner(EDITOR_SPINNER);
             await editor.fromJSON(data);
             this.extendNodes();
             if (autorun)
                 this.startVisualization();
         });
+    } else {
+        const forkTemplate = urlParams.get("forktemplate");
+        if (forkTemplate !== null) {
+            const storage = opener.sciviStorage;
+            if (storage) {
+                const template = storage[forkTemplate];
+                if (template) {
+                    const autorun = urlParams.get("start");
+                    if (autorun) {
+                        $(".scivi_slide_1").hide();
+                        $("#scivi_btn_visualize").hide();
+                    }
+                    const runTemplate = async () => {
+                        this.forked = true;
+                        await editor.fromJSON(JSON.parse(template));
+                        this.extendNodes();
+                        if (autorun)
+                            this.startVisualization();
+                    };
+                    runTemplate();
+                }
+            }
+        }
     }
-    
+
     //--------------- connect to server -----------------
     if (window.location.protocol === "http:") {
         let addr = document.URL.split(':')[1].slice(2);
@@ -245,6 +280,18 @@ SciViEditor.prototype.run = function (mode)
                     let progress = msg.progress;
                     $("#scivi_load_progressbar").progressbar({value: progress});
                 } break;
+                case "wait_for_destruction": {
+                } break;
+                case "api_response": {
+                    let responseKey = `${msg.caller}::${msg.api}`;
+                    if (this.apiResponses[responseKey] !== undefined) {
+                        this.apiResponses[responseKey].resolve(this.parseAPITypes(msg.outputs, msg.types));
+                        delete this.apiResponses[responseKey];
+                    }
+                } break;
+                case "error": {
+                    this.showError(msg.message);
+                } break;
                 default: console.warn("Unknown message from command server", msg); break;
             }
         };
@@ -253,7 +300,7 @@ SciViEditor.prototype.run = function (mode)
 
 SciViEditor.prototype.startVisualization = function ()
 {
-    if (!this.inVisualization) 
+    if (!this.inVisualization)
     {
         if (this.mode == VISUALIZATION_MODE)// no wait server if it's just visualization mode
         {
@@ -278,7 +325,6 @@ SciViEditor.prototype.startVisualization = function ()
             else if (this.mode == MIXED_MODE) 
                 this.runMixed();
         }
-        
     } else {
         this.inVisualization = false;
         this.clearViewport();
@@ -366,10 +412,11 @@ SciViEditor.prototype.uploadEON = function ()
 
 SciViEditor.prototype.runMixed = function ()
 {
-    var content = JSON.stringify(this.editor.toJSON(), (key, value) => {
+    const content = JSON.stringify(this.editor.toJSON(), (key, value) => {
         return key === "cache" ? undefined : value;
     });
-    $.post("/gen_mixed", content, (data) => {
+    const genMixedUrl = this.forked ? "/gen_mixed_forked" : "/gen_mixed";
+    $.post(genMixedUrl, content, (data) => {
         document.getElementById('scivi_loadscreen').style.display = 'none';
         if (data["error"]) 
         {
@@ -384,7 +431,7 @@ SciViEditor.prototype.runMixed = function ()
         $("#scivi_btn_visualize").css({"padding-left": "10px", "padding-right": "10px"});
         $(".scivi_menu").css({"margin-left": "20px"});
 
-        var compRes = data["compRes"];
+        const compRes = data["compRes"];
         // Expected resource format:
         // { address: "IP:Port", corTable: correspondences, eon: [bytes] }
         // if eon.length == 0, this means serverside resource, else edge resource.
@@ -431,9 +478,9 @@ SciViEditor.prototype.registerNode = function (name, uid, inputs, outputs, worke
             }
             return node;
         },
-        worker(node, inputs, outputs) {
+        async worker(node, inputs, outputs) {
             try {
-                workerFunc(node, inputs, outputs);
+                await workerFunc(node, inputs, outputs);
             } catch(err) {
                 _this.showError(err);
             }
@@ -493,7 +540,7 @@ SciViEditor.prototype.extendNodes = function ()
     });
 }
 
-SciViEditor.prototype.process = function ()
+SciViEditor.prototype.process = async function ()
 {
     function dumpToArray(nodes)
     {
@@ -585,7 +632,7 @@ SciViEditor.prototype.process = function ()
             for (var j = 0, m = nodes[i].outputs.length; j < m; ++j)
                 outputs.push(null);
             //console.log('call worker for', nodes[i].title, 'with input:', inputs)
-            this.components[nodes[i].title].worker(node, inputs, outputs);
+            await this.components[nodes[i].title].worker(node, inputs, outputs);
 
             node.outputData = outputs;
         }
@@ -629,38 +676,85 @@ SciViEditor.prototype.placeVisual = function (desiredDepth, currentDepth, rootCo
 
 SciViEditor.prototype.addVisualToViewport = function (el, pos, forceDir)
 {
-    var vp = this.viewportContainer();
+    const vp = this.viewportContainer();
     while (vp.firstChild)
         vp.removeChild(vp.firstChild);
     el.splitIndex = pos[1];
     this.visuals.push(el);
     this.visuals.sort((e1, e2) => { return e1.splitIndex > e2.splitIndex ? 1 : -1; });
     if (forceDir === "vertical" || (forceDir === undefined && this.forceDir === "vertical")) {
-        for (var i = 0, n = this.visuals.length; i < n; ++i)
+        for (let i = 0, n = this.visuals.length; i < n; ++i)
             vp.appendChild(this.visuals[i]);
-        var h = 0;
-        for (var i = 0, n = this.visuals.length; i < n; ++i) {
+        let h = 0;
+        for (let i = 0, n = this.visuals.length; i < n; ++i) {
             if (!this.visuals[i].style.height)
                 h += $(this.visuals[i].firstChild).outerHeight(true);
         }
-        for (var i = 0, n = this.visuals.length; i < n; ++i) {
+        for (let i = 0, n = this.visuals.length; i < n; ++i) {
             if (this.visuals[i].style.height)
                 this.visuals[i].style.height = "calc(100% - " + h + "px)";
         }
+    } else if (forceDir === "stack") {
+        const d = $("<div style='overflow: auto; height: 100%'>");
+        for (let i = 0, n = this.visuals.length; i < n; ++i)
+            d[0].appendChild(this.visuals[i]);
+        vp.appendChild(d[0]);
     } else {
         if (this.visuals.length == 1)
             vp.appendChild(el);
         else
         {
-            var visualContainers = [];
+            const visualContainers = [];
             this.placeVisual(Math.ceil(Math.log(this.visuals.length) / Math.log(2)), 1, vp, visualContainers, [0], forceDir);
-            for (var i = 0, n = this.visuals.length; i < n; ++i)
+            for (let i = 0, n = this.visuals.length; i < n; ++i)
                 visualContainers[i].appendChild(this.visuals[i]);
         }
     }
     if (forceDir !== undefined)
         this.forceDir = forceDir;
     window.dispatchEvent(new Event("resize"));
+}
+
+SciViEditor.prototype.selectTab = function (index)
+{
+    const vp = this.viewportContainer();
+    const tabBar = vp.firstChild;
+    for (let i = 0, n = this.visuals.length; i < n; ++i) {
+        if (i === index) {
+            tabBar.children[i].classList.add("scivi_tab_selected");
+            this.visuals[i].style.visibility = "visible";
+            this.visuals[i].style.removeProperty("height");
+            this.visuals[i].dispatchEvent(new CustomEvent("scivi:tabopen",
+                                                          { detail: { tabIndex: i },
+                                                            bubbles: true,
+                                                            cancelable: true }));
+        } else {
+            tabBar.children[i].classList.remove("scivi_tab_selected");
+            this.visuals[i].style.visibility = "hidden";
+            this.visuals[i].style.height = "0px";
+        }
+    }
+}
+
+SciViEditor.prototype.addTabToViewport = function (el, pos, name)
+{
+    const vp = this.viewportContainer();
+    while (vp.firstChild)
+        vp.removeChild(vp.firstChild);
+    const tabBar = $("<div class='scivi_tabbar'>");
+    vp.appendChild(tabBar[0]);
+    el.splitIndex = pos[0];
+    el.tabName = name;
+    this.visuals.push(el);
+    this.visuals.sort((e1, e2) => { return e1.splitIndex > e2.splitIndex ? 1 : -1; });
+    for (let i = 0, n = this.visuals.length; i < n; ++i) {
+        const tab = $("<button class='scivi_tab'>");
+        tab.click(() => { this.selectTab(i); });
+        tab.text(this.visuals[i].tabName);
+        tabBar.append(tab);
+        vp.appendChild(this.visuals[i]);
+    }
+    this.selectTab(0);
 }
 
 SciViEditor.prototype.clearViewport = function ()
@@ -671,13 +765,19 @@ SciViEditor.prototype.clearViewport = function ()
     this.visuals = [];
     this.forceDir = undefined;
 
-    var body = document.querySelectorAll("body")[0];
-    for (var i = 0; i < body.children.length;) {
-        if (body.children[i].id !== "embrace")
-            body.removeChild(body.children[i]);
-        else
-            ++i;
-    }
+    // FIXME: the following COMMENTED OUT code is actually not useless, as some artifacts tend to pop up in the body,
+    // probably because of jquery. So you should debug this and fix properly. Of course, NO new artifacts should pop
+    // up in the body during the visualisation process. Everything should stay local in the viewport container.
+    // Also, now error message dialog (if any) is teleported to the body, and if deleted, can never reappear,
+    // which is positively bad structure.
+    //
+    // var body = document.querySelectorAll("body")[0];
+    // for (var i = 0; i < body.children.length;) {
+    //     if (body.children[i].id !== "embrace")
+    //         body.removeChild(body.children[i]);
+    //     else
+    //         ++i;
+    // }
 }
 
 SciViEditor.prototype.getNodeByID = function (nodeID)
@@ -715,20 +815,33 @@ SciViEditor.prototype.escapeHTML = function (text)
 SciViEditor.prototype.showError = function (err)
 {
     console.log(err);
+    if ($("#scivi_error").hasClass("ui-dialog-content"))
+        return;
     $("#scivi_error_text").html(this.escapeHTML(err));
     var dlg = $("#scivi_error").dialog({
         modal: true,
         buttons: {
             Ok: () => {
-                $(this).dialog("close");
+                $("#scivi_error").dialog("close");
             }
         }
     });
+    $("#scivi_error").dialog("open");
     var dp = dlg.parent();
     dp.css("background", "#FBDAC9").css("border", "1px solid #3F3F3F");
     dp.find(".ui-dialog-buttonpane").css("background", "#FBDAC9").css("border-top", "1px solid #3F3F3F");
     dp.find(".ui-dialog-titlebar").css("background", "#FF4D00").css("color", "#FFFFFF");
     dp.find(".ui-button").css("border", "1px solid #3F3F3F");
+}
+
+SciViEditor.prototype.showSpinner = function (i)
+{
+    $(`#spinner_${i}`).css("display", "flex");
+}
+
+SciViEditor.prototype.hideSpinner = function (i)
+{
+    $(`#spinner_${i}`).css("display", "none");
 }
 
 SciViEditor.prototype.instEdgeNode = function (device, uid, guid, index, count)
@@ -743,15 +856,15 @@ SciViEditor.prototype.instEdgeNode = function (device, uid, guid, index, count)
 
 SciViEditor.prototype.commStateChanged = function ()
 {
-    var n = 0;
-    Object.keys(this.commsReconnects).forEach((key) => {
-        if (this.commsReconnects[key] > 0)
-            ++n;
-    });
-    if (n === 1)
-        $(".loader").show();
-    else if (n === 0)
-        $(".loader").hide();
+    // var n = 0;
+    // Object.keys(this.commsReconnects).forEach((key) => {
+    //     if (this.commsReconnects[key] > 0)
+    //         ++n;
+    // });
+    // if (n === 1)
+    //     this.showSpinner(VIS_SPINNER);
+    // else if (n === 0)
+    //     this.hideSpinner(VIS_SPINNER);
 }
 
 SciViEditor.prototype.startComm = function (address, addressCorrespondences, eon = null)
@@ -894,4 +1007,57 @@ SciViEditor.prototype.saveFile = function (data, fileName, fileExt, fileType, sh
     if (!fileName.includes("."))
         fileName += fileExt;
     FileSaver.saveAs(new Blob([ data ], {type: fileType}), fileName);
+}
+
+SciViEditor.prototype.getCookieValue = function (name)
+{
+    const regex = new RegExp(`(^| )${name}=([^;]+)`);
+    const match = document.cookie.match(regex);
+    if (match)
+        return match[2];
+    return null;
+}
+
+SciViEditor.prototype.callAPI = function (dfdNodeID, apiID, ...inputs)
+{
+    const call = { exe: this.getCookieValue("exe"), caller: dfdNodeID, api: apiID, inputs: inputs };
+    const response = { resolve: null, reject: null };
+    const result = new Promise((resolve, reject) => { response.resolve = resolve; response.reject = resolve; });
+    const responseKey = `${dfdNodeID}::${apiID}`;
+    const oldResponse = this.apiResponses[responseKey];
+    if (oldResponse !== undefined)
+        oldResponse.reject();
+    this.apiResponses[responseKey] = response;
+    this.command_socket.send(JSON.stringify(call));
+    return result;
+}
+
+SciViEditor.prototype.parseAPIType = function (output, type)
+{
+    switch (type.toString()) {
+        case "JSON":
+            return JSON.parse(output);
+
+        case "String":
+            return output;
+
+        case "":
+            return null;
+
+        default:
+            console.warn(`Unsupported API type: <${type}>`);
+            return undefined;
+    }
+}
+
+SciViEditor.prototype.parseAPITypes = function (outputs, types)
+{
+    if (Array.isArray(outputs)) {
+        let result = [];
+        for (let i = 0; i < outputs.length; ++i)
+            result.push(this.parseAPIType(outputs[i], types[i]));
+        return result;
+    } else {
+        return this.parseAPIType(outputs, types);
+    }
 }

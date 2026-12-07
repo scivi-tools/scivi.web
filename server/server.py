@@ -7,6 +7,7 @@ import re
 import importlib
 import datetime
 import socket
+import os
 from typing import Dict, List, Tuple, Optional
 
 import websockets
@@ -34,7 +35,7 @@ def get_unused_port():
     so.bind(('localhost', 0))
     _, port = so.getsockname()
     so.close()
-    return port 
+    return port
 
 class Mode(Enum):
     '''
@@ -97,13 +98,24 @@ class SciViServer:
     async def wait_for_connection(self):
         self.commandServer = await websockets.serve(self.client_handler, port = self.commandServerPort)
         print("Command server started at", self.commandServerPort, "port")
-         
+
     async def client_handler(self, websocket):
         print("Client connected to command server", self.commandServerPort)
         self.webSockets.append(websocket)
         try:
             async for message in websocket:
                 print('message received', message)
+                msg = json.loads(message)
+                if "api" in msg:
+                    outputs, types = self.execers[msg["exe"]].call_api(msg["api"], msg["inputs"], msg["caller"])
+                    response = { \
+                        "command": "api_response", \
+                        "caller": msg["caller"], \
+                        "api": msg["api"], \
+                        "outputs": outputs, \
+                        "types": types \
+                    }
+                    self.commandServerLoop.create_task(websocket.send(json.dumps(response)))
         finally:
             self.webSockets.remove(websocket)
             print('Connection with command server was closed')
@@ -113,33 +125,36 @@ class SciViServer:
 
     def broadcast(self, message : str):
         for socket in self.webSockets:
-            self.commandServerLoop.create_task(socket.send(message))
+            # self.commandServerLoop.create_task(socket.send(message))
+            asyncio.run_coroutine_threadsafe(socket.send(message), self.commandServerLoop)
 
-    def setOnto(self, pathToOnto):
-        self.onto = OntoMerger(pathToOnto).onto
-        OntoHasher(self.onto)
-        self.loc = "eng"
-        self.tree = ""
-        self.treeID = 1
-        self.treeHandlers = ""
-        self.treeNodes = ""
-        self.typeColors = {}
-        self.mode = Mode.UNDEFINED
-        self.dependencies = {}
-        self.files = {}
-        self.execers: Dict[str, Execer] = {}
-        self.codeUtils = CodeUtils()
-        if self.pathToOnto != pathToOnto:
-            self.nodeStates = {} # Global storage for each node
-        self.pathToOnto = pathToOnto
+    def set_onto(self, pathToOnto):
+        if pathToOnto != self.pathToOnto:
+            self.onto = OntoMerger(pathToOnto).onto
+            OntoHasher(self.onto)
+            self.loc = "eng"
+            self.tree = ""
+            self.treeID = 1
+            self.treeHandlers = ""
+            self.treeNodes = ""
+            self.typeColors = {}
+            self.mode = Mode.UNDEFINED
+            self.dependencies = {}
+            self.files = {}
+            self.execers: Dict[str, Execer] = {}
+            self.compResources = {}
+            self.codeUtils = CodeUtils()
+            if self.pathToOnto != pathToOnto:
+                self.nodeStates = {} # Global storage for each node
+            self.pathToOnto = pathToOnto
 
 
     def add_node(self, node: Node):
-        self.tree = self.tree +\
-                    "<li><input type='checkbox' id='i" +\
-                    str(self.treeID) +\
-                    "'/><label for='i" +\
-                    str(self.treeID) +\
+        self.tree = self.tree + \
+                    "<li><input type='checkbox' id='i" + \
+                    str(self.treeID) + \
+                    "'/><label for='i" + \
+                    str(self.treeID) + \
                     "'>" + node + "</label>"
         self.treeID = self.treeID + 1
 
@@ -151,13 +166,14 @@ class SciViServer:
                 t = first(self.onto.get_typed_nodes_linked_from(s, "is_a", "Type"))
             if not t:
                 print("WARNING: Ignoring socket with no type <" + s.name + ">")
+                continue
             if "color" in t.attributes:
                 self.typeColors[t.name] = t.attributes["color"]
             else:
                 self.typeColors[t.name] = "#000000"
-            result = result +\
-                     "{ 'name': '" + s.name +\
-                     "', 'type': '" + t.name +\
+            result = result + \
+                     "{ 'name': '" + s.name + \
+                     "', 'type': '" + t.name + \
                      "' },"
         return result + "]"
 
@@ -175,6 +191,12 @@ class SciViServer:
             return "image/png"
         elif filename.endswith(".jpg"):
             return "image/jpeg"
+        elif filename.endswith(".gif"):
+            return "image/gif"
+        elif filename.endswith(".wasm"):
+            return "application/wasm"
+        elif filename.endswith(".dat"):
+            return "application/x-binary"
         return None
 
     def get_mime(self, node: Node):
@@ -250,7 +272,7 @@ class SciViServer:
         else:
             return 0
 
-    def resolve_containers(self, code, inputs: List[Node], outputs : List[Node], settings : List[Node], viewType: Node):
+    def resolve_containers(self, code, inputs: List[Node], outputs: List[Node], settings: List[Node], viewType: Node, apis: List[Node]):
         props = re.findall(r"PROPERTY\[\"(.+?)\"\]", code)
         for p in props:
             found = False
@@ -275,27 +297,38 @@ class SciViServer:
         else:
             addVisualCall = "var ADD_VISUAL = function (con) { editor.addVisualToViewport(con, node.position); }; "
         code = addVisualCall +\
+               "var ADD_TAB = function (con, name) { editor.addTabToViewport(con, node.position, name); }; " +\
+               "var SHOW_SPINNER = function () { editor.showSpinner(2); }; " +\
+               "var HIDE_SPINNER = function () { editor.hideSpinner(2); }; " +\
                "var UPDATE_WIDGETS = function () { editor.updateWidgets(node); }; " +\
                code
-        # TODO: Fix replaces
         for i, inp in enumerate(inputs):
             code = code.replace("HAS_INPUT[\"" + inp.name + "\"]", "(inputs[" + str(i) + "].length > 0)")
             code = code.replace("INPUT[\"" + inp.name + "\"]", "inputs[" + str(i) + "][0]")
-            #code = re.sub("(INPUT|input)((\[[\"\'](" + inp["name"] + ")[\"\']\])|\." + inp["name"] + ")", "inputs[" + str(i) + "][0]", code);
         for i, outp in enumerate(outputs):
             code = code.replace("OUTPUT[\"" + outp.name + "\"]", "outputs[" + str(i) + "]")
-            
+
         code = code.replace("DATA", "node.data")
         code = code.replace("CACHE", "node.data.cache")
+        code = code.replace("OPERATOR_ID", "node.id")
         code = code.replace("PROCESS", "editor.process")
         code = code.replace("IN_VISUALIZATION", "editor.inVisualization")
         code = code.replace("SETTINGS_VAL", "node.data.settingsVal")
         code = code.replace("SETTINGS_CHANGED", "node.data.settingsChanged")
         code = code.replace("SETTINGS", "node.data.settings")
         code = code.replace("SAVE_FILE", "editor.saveFile")
+
+        if apis:
+            for api in apis:
+                if first(self.onto.get_typed_nodes_linked_from(api, "has", "Input")):
+                    apiCall = f"editor.callAPI(node.id, {api.id}, "
+                else:
+                    apiCall = f"editor.callAPI(node.id, {api.id}"
+                code = code.replace(f"{api.name}(", apiCall)
+
         return code
 
-    def gen_worker(self, workers, inputs, outputs, settings):
+    def gen_worker(self, workers, inputs, outputs, settings, apis: List[Node]):
         w = first(workers)
         if w:
             masks = self.onto.get_typed_nodes_linked_from(w, "has", "Code Mask")
@@ -303,22 +336,22 @@ class SciViServer:
             proto = first(self.onto.get_nodes_linked_from(w, "is_instance"))
             viewType = first(self.onto.get_typed_nodes_linked_from(proto, "is_a", "View"))
             self.add_dependencies(w)
-            return "function (node, inputs, outputs) { " + \
-                self.resolve_containers(code, inputs, outputs, settings, viewType) +\
-                     " }"
+            return "async function (node, inputs, outputs) { " + \
+                   self.resolve_containers(code, inputs, outputs, settings, viewType, apis) + \
+                   " }"
         else:
             code = ""
-            return "function (node, inputs, outputs) { " +\
-                        self.resolve_containers(code, inputs, outputs, settings, None) +\
-                        "if (node.data.outputDataPool && node.data.outputDataPool.length > 0) { " +\
-                            "let received_data = node.data.outputDataPool.shift(); " +\
-                            "for (var i = 0, n = outputs.length; i < n; ++i) " +\
-                                "outputs[i] = received_data[i]; " +\
-                        "} " +\
-                        "if (node.data.txAddress) { " +\
-                            "for (var i = 0, n = inputs.length; i < n; ++i) " +\
-                                "editor.transmitInput(node.data.txAddress, node.id, i, inputs[i][0]); " +\
-                        "} " +\
+            return "function (node, inputs, outputs) { " + \
+                        self.resolve_containers(code, inputs, outputs, settings, None, apis) + \
+                        "if (node.data.outputDataPool && node.data.outputDataPool.length > 0) { " + \
+                            "let received_data = node.data.outputDataPool.shift(); " + \
+                            "for (var i = 0, n = outputs.length; i < n; ++i) " + \
+                                "outputs[i] = received_data[i]; " + \
+                        "} " + \
+                        "if (node.data.txAddress) { " + \
+                            "for (var i = 0, n = inputs.length; i < n; ++i) " + \
+                                "editor.transmitInput(node.data.txAddress, node.id, i, inputs[i][0]); " + \
+                        "} " + \
                    "}"
 
     def gen_settings(self, settings: List[Node]):
@@ -362,6 +395,7 @@ class SciViServer:
                 widgets = self.onto.get_typed_nodes_linked_to(t, "is_used", "Widget")
                 widget = None
                 for w in widgets:
+                    self.add_dependencies(w)
                     if self.get_language(w) == "JavaScript":
                         widget = w
                         break
@@ -405,7 +439,8 @@ class SciViServer:
         outputNodes = sorted(outputNodes, key = lambda outp: outp.id)
         outputs = self.gen_sockets(outputNodes)
         settingNodes = self.onto.get_typed_nodes_linked_from_inherited(leaf, "has", "Setting")
-        worker = self.gen_worker(self.onto.get_typed_nodes_linked_to(leaf, "is_instance", "ClientSideWorker"), inputNodes, outputNodes, settingNodes)
+        worker = self.gen_worker(self.onto.get_typed_nodes_linked_to(leaf, "is_instance", "ClientSideWorker"), \
+                                 inputNodes, outputNodes, settingNodes, self.apis)
         sett = self.gen_settings(settingNodes)
         self.treeNodes = self.treeNodes +\
                          "editor.registerNode('" + leaf.name+ "', " + str(leaf.UID) + ", " + inputs + ", " + outputs + ", " + worker + ", " + sett + ");"
@@ -430,6 +465,11 @@ class SciViServer:
         self.tree = "<ul>"
 
         rootNode = first(self.onto.get_nodes_by_name("Root"))
+        apiNode = first(self.onto.get_nodes_by_name("API"))
+        if apiNode:
+            self.apis = self.onto.get_nodes_linked_to(apiNode, "is_a")
+        else:
+            self.apis = None
         categories = self.onto.get_nodes_linked_to(rootNode, "is_a")
         for category in categories:
             self.add_tree_level(category.name, self.onto.get_nodes_linked_to(category, "is_a"))
@@ -513,6 +553,7 @@ class SciViServer:
                 self.execers[serverTaskHash] = execer
                 execer.turn(ExecutionMode.INITIALIZATION)
                 execer.start()
+                execer.process()
             compRes.append({ "address": serverAddress + ":" + str(dataServerPort), "corTable": serverCorTable, "eon": [] })
         # Edge
         edgeRes = first(mixedOnto.get_nodes_by_name("ESP8266"))
@@ -528,25 +569,42 @@ class SciViServer:
                     for b in bs:
                         eonBytes.append(b)
                     compRes.append({ "address": edgeAddress, "corTable": edgeCorTable, "eon": eonBytes })
-        return { "compRes": compRes }, serverTaskHash
+        compRes = { "compRes": compRes }
+        if serverTaskHash:
+            self.compResources[serverTaskHash] = compRes
+        return compRes, serverTaskHash
+
+    def retrieve_comp_res(self, serverTaskHash):
+        if serverTaskHash and serverTaskHash in self.compResources:
+            return self.compResources[serverTaskHash]
+        else:
+            return None
+
+    def retrieve_glob(self, serverTaskHash):
+        if serverTaskHash and serverTaskHash in self.execers:
+            return self.execers[serverTaskHash].glob
+        else:
+            return None
 
     def stop_execer(self, serverTaskHash):
         if serverTaskHash and serverTaskHash in self.execers:
             self.execers[serverTaskHash].stop()
             self.execers[serverTaskHash].join()
             del self.execers[serverTaskHash]
+            del self.compResources[serverTaskHash]
 
     def stop_all_execers(self):
         for execerTaskHash in self.execers:
             self.execers[execerTaskHash].stop()
             self.execers[execerTaskHash].join()
         self.execers = {}
+        self.compResources = {}
 
     def get_file_from_storage(self, filename, serverTaskHash):
         if filename in self.files:
             return self.files[filename]
-        elif (serverTaskHash in self.execers) and ("/" + filename in self.execers[serverTaskHash].publishedFiles):
-            return { "content": self.codeUtils.read_file("/" + filename), "mime": self.guess_mime(filename) }
+        elif (serverTaskHash in self.execers) and (filename in self.execers[serverTaskHash].publishedFiles):
+            return { "content": self.codeUtils.read_file(os.path.abspath(filename)), "mime": self.guess_mime(filename) }
         return None
 
     def gen_firmware(self, elementName):
